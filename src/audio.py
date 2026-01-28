@@ -87,13 +87,14 @@ def mulaw_to_pcm_16k(mulaw_bytes: bytes) -> np.ndarray:
 def pcm_16k_to_mulaw_8k(pcm_16k_bytes: bytes) -> bytes:
     """
     Resample 16-bit mono PCM 16kHz -> 8kHz and encode to mu-law for Twilio.
+    Uses polyphase resampling for better anti-aliasing (telephony quality).
     Input: bytes from Piper (16-bit LE, 16kHz). Output: raw mu-law bytes.
     """
     samples = np.frombuffer(pcm_16k_bytes, dtype=np.int16)
-    n = len(samples)
-    if n == 0:
+    if len(samples) == 0:
         return b""
-    down = signal.resample(samples, (n + 1) // 2)[: n // 2]
+    # Polyphase resampling: 16k -> 8k (1:2 downsampling with anti-aliasing)
+    down = signal.resample_poly(samples, 1, 2)
     pcm_8k = np.clip(down, -32768, 32767).astype(np.int16)
     return _pcm_to_mulaw(pcm_8k.tobytes())
 

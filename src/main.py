@@ -40,6 +40,18 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Voice AI Agent")
 
+# Opening greeting played when the call connects (sales agent at Flowrated)
+OPENING_GREETING = (
+    "Hello! I'm your sales agent at Flowrated. How can I help you today?"
+)
+
+# Sentinel: when the worker receives this, it plays the opening greeting (no STT)
+class _OpeningGreetingSentinel:
+    pass
+
+
+OPENING_GREETING_SENTINEL = _OpeningGreetingSentinel()
+
 
 def _split_sentences(text: str) -> list[str]:
     """Split on sentence-ending punctuation followed by space."""
@@ -49,23 +61,50 @@ def _split_sentences(text: str) -> list[str]:
     return [s.strip() for s in parts if s.strip()]
 
 
+async def _play_tts(websocket: WebSocket, sid: str, text: str, shared: dict) -> None:
+    """Play TTS for the given text; respects cancel_tts. Sends entire sentences for smoother playback."""
+    for sentence in _split_sentences(text):
+        if shared.get("cancel_tts"):
+            break
+        if not sentence:
+            continue
+        pcm = tts_synthesize(sentence)
+        if not pcm:
+            continue
+        if shared.get("cancel_tts"):
+            break
+        mulaw = pcm_16k_to_mulaw_8k(pcm)
+        # Send entire sentence at once - Twilio buffers it smoothly
+        # Chunking was causing choppy/stuttering audio
+        if mulaw:
+            await send_media(websocket, sid, mulaw)
+
+
 async def _process_worker(
     websocket: WebSocket,
     stream_sid_ref: dict,
     queue: asyncio.Queue,
     shared: dict,
 ) -> None:
-    """Background task: take segments from queue, run STT->RAG->LLM->TTS->send_media. Honors cancel_tts for barge-in."""
+    """Background task: opening greeting on start, then STT -> intent -> RAG or chat -> TTS. Honors cancel_tts."""
     while True:
         segment = await queue.get()
-        shared["state"] = "transcribing"
         shared["cancel_tts"] = False
         sid = stream_sid_ref.get("value")
         if not sid:
-            logger.warning("Dropping utterance: stream_sid not yet set")
+            logger.warning("Dropping: stream_sid not yet set")
             shared["state"] = "listening"
             continue
         try:
+            # Play opening greeting when call starts (sentinel from queue)
+            if segment is OPENING_GREETING_SENTINEL:
+                shared["state"] = "speaking"
+                logger.info("Playing opening greeting")
+                await _play_tts(websocket, sid, OPENING_GREETING, shared)
+                shared["state"] = "listening"
+                continue
+
+            shared["state"] = "transcribing"
             text = stt_transcribe(segment)
             if not text:
                 shared["state"] = "listening"
@@ -74,25 +113,14 @@ async def _process_worker(
             shared["state"] = "thinking"
             intent = classify_intent(text)
             logger.info("Intent: %s", intent)
-            if intent == "greeting":
-                reply = llm_chat(text)
-            else:
+            if intent == "flowrated":
                 chunks = rag_retrieve(text, k=3)
                 reply = llm_answer(text, chunks)
+            else:
+                reply = llm_chat(text)
             logger.info("Agent: %s", reply)
             shared["state"] = "speaking"
-            for sentence in _split_sentences(reply):
-                if shared.get("cancel_tts"):
-                    break
-                if not sentence:
-                    continue
-                pcm = tts_synthesize(sentence)
-                if not pcm:
-                    continue
-                if shared.get("cancel_tts"):
-                    break
-                mulaw = pcm_16k_to_mulaw_8k(pcm)
-                await send_media(websocket, sid, mulaw)
+            await _play_tts(websocket, sid, reply, shared)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -146,6 +174,11 @@ async def websocket_endpoint(websocket: WebSocket):
                 stream_sid_ref["value"] = get_stream_sid(data)
                 fmt = get_media_format(data)
                 logger.info("Stream start streamSid=%s mediaFormat=%s", stream_sid_ref["value"], fmt)
+                # Queue opening greeting so the agent speaks first
+                try:
+                    queue.put_nowait(OPENING_GREETING_SENTINEL)
+                except asyncio.QueueFull:
+                    logger.warning("Queue full, skipping opening greeting")
             elif event == "media":
                 track = get_media_track(data)
                 if track == "outbound":

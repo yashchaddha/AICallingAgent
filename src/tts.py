@@ -57,21 +57,37 @@ def synthesize(text: str) -> bytes:
 
 
 def synthesize_16k(text: str) -> bytes:
-    """Return 16-bit PCM at 16kHz (resample if model uses different rate)."""
+    """Return 16-bit PCM at 16kHz (resample if model uses different rate). Includes normalization for telephony."""
     raw = synthesize(text)
     if not raw:
         return b""
+    import numpy as np
+    from scipy import signal
+    
+    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+    
+    # Get model sample rate
     try:
         voice = _load_voice()
         rate = getattr(voice, "config", None) and getattr(voice.config, "sample_rate", None)
     except Exception:
         rate = None
-    if rate == 16000 or rate is None:
-        return raw
-    import numpy as np
-    from scipy import signal
-    samples = np.frombuffer(raw, dtype=np.int16)
-    n = len(samples)
-    out_len = int(round(n * 16000 / rate))
-    resampled = signal.resample(samples, out_len)
-    return np.clip(resampled, -32768, 32767).astype(np.int16).tobytes()
+    
+    # Resample if needed (using polyphase for better quality)
+    if rate and rate != 16000:
+        # Polyphase resampling preserves quality better than FFT-based resample
+        resampled = signal.resample_poly(samples, 16000, rate)
+        samples = resampled
+    
+    # Normalize audio to ~70% peak (optimal for telephony, prevents distortion)
+    max_val = np.max(np.abs(samples))
+    if max_val > 0:
+        # Only normalize if audio is too quiet or too loud
+        current_peak = max_val
+        target_peak = 0.7 * 32767  # 70% of max int16
+        if current_peak < 0.3 * 32767 or current_peak > 0.9 * 32767:
+            samples = samples * (target_peak / current_peak)
+    
+    # Convert back to int16
+    samples = np.clip(samples, -32767, 32767).astype(np.int16)
+    return samples.tobytes()

@@ -42,14 +42,16 @@ def answer(question: str, context: list[str], *, model: str | None = None, base_
 
 def chat(message: str, *, model: str | None = None, base_url: str | None = None) -> str:
     """
-    Conversational reply for greetings and small talk. Brief, friendly, no RAG.
+    Conversational reply: you are a sales agent at Flowrated. Normal, friendly conversation.
+    For product/company details the caller will be routed to RAG; here just chat naturally.
     """
     model = model or OLLAMA_MODEL
     base_url = (base_url or OLLAMA_URL).rstrip("/")
     prompt = (
-        "You are a friendly phone support agent. The caller said something conversational "
-        "(e.g. hello, how are you, thanks, bye). Reply in one or two short sentences. "
-        "Be natural and warm. Do not use bullet points or long paragraphs.\n\n"
+        "You are a friendly sales agent at Flowrated, on a phone call. Have a normal, brief conversation. "
+        "Reply in one or two short sentences. Be warm and professional. "
+        "If they ask about Flowrated products or company, say you'd be happy to tell them and give a brief answer, "
+        "or that you can share more details. Do not use bullet points or long paragraphs.\n\n"
         f"Caller: {message}\n\nYour brief reply:"
     )
     try:
